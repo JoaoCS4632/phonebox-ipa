@@ -1,0 +1,112 @@
+# Compila o app PhoneBox para iPhone num Mac do GitHub e entrega um .ipa SEM assinatura.
+# O .ipa é assinado depois, no Windows, pelo Sideloadly com o seu Apple ID.
+#
+# Uso: aba Actions > "Gerar IPA do PhoneBox" > Run workflow.
+# Quando terminar, baixe o artefato no fim da página da execução (vem dentro de um .zip).
+
+name: Gerar IPA do PhoneBox
+
+on:
+  workflow_dispatch:
+    inputs:
+      fonte:
+        description: "Qual app compilar"
+        type: choice
+        options:
+          - oficial (ersinkoc/phonebox)
+          - adaptacao (techclue47/phonebox-ios)
+        default: oficial (ersinkoc/phonebox)
+      versao:
+        description: "Tag ou branch do código (vazio = a mais recente)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: Compilar e empacotar o .ipa
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ startsWith(inputs.fonte, 'oficial') && 'ersinkoc/phonebox' || 'techclue47/phonebox-ios' }}
+          ref: ${{ inputs.versao }}
+          path: src
+          persist-credentials: false
+
+      - name: Definir um Bundle ID só seu
+        # Um Apple ID gratuito não consegue registrar um Bundle ID que outra pessoa já usou,
+        # então o app recebe um ID derivado do dono deste repositório.
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9-')
+          echo "BUNDLE_ID=io.github.${owner}.phonebox" >> "$GITHUB_ENV"
+          xcodebuild -version
+
+      - name: Compilar o app oficial
+        if: startsWith(inputs.fonte, 'oficial')
+        working-directory: src/ios/PhoneBox
+        run: |
+          set -euo pipefail
+          grep -q 'PRODUCT_BUNDLE_IDENTIFIER: net.oxog.phonebox.ios' project.yml \
+            || echo "::warning::Bundle ID original não encontrado em project.yml; mantendo o do projeto."
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: net.oxog.phonebox.ios/PRODUCT_BUNDLE_IDENTIFIER: ${BUNDLE_ID}/" project.yml
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild \
+            -project PhoneBox.xcodeproj \
+            -scheme PhoneBox \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -quiet build
+          echo "APP=$RUNNER_TEMP/dd/Build/Products/Release-iphoneos/PhoneBox.app" >> "$GITHUB_ENV"
+          echo "NOME=PhoneBox-oficial" >> "$GITHUB_ENV"
+
+      - name: Compilar a adaptação (techclue47)
+        if: startsWith(inputs.fonte, 'adaptacao')
+        working-directory: src
+        run: |
+          set -euo pipefail
+          # troca o prefixo do app e da extensão (…phonebox e …phonebox.controls)
+          sed -i '' "s/net\.bkriegeskotte\.phonebox/${BUNDLE_ID}/g" PhoneBox.xcodeproj/project.pbxproj
+          xcodebuild \
+            -project PhoneBox.xcodeproj \
+            -target PhoneBox \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -quiet build
+          echo "APP=$PWD/build/Release-iphoneos/PhoneBox.app" >> "$GITHUB_ENV"
+          echo "NOME=PhoneBox-adaptacao" >> "$GITHUB_ENV"
+
+      - name: Conferir o app
+        run: |
+          set -euo pipefail
+          test -f "$APP/Info.plist"
+          test -f "$APP/www/index.html" || { echo "::error::O painel (www) não entrou no app."; exit 1; }
+          echo "Bundle ID: $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")"
+          if [ -d "$APP/PlugIns" ]; then ls "$APP/PlugIns"; fi
+
+      - name: Empacotar o .ipa
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" out
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/out/${NOME}.ipa" Payload)
+          ls -lh out
+
+      - name: Publicar o .ipa como artefato
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NOME }}-ipa
+          path: out/*.ipa
+          retention-days: 30
+          if-no-files-found: error
